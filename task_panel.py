@@ -13,14 +13,14 @@ import math
 import uuid
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QRectF, QSize, QLineF
+from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRect, QRectF, QSize, QLineF, QTime
 from PySide6.QtGui import (
     QColor, QPixmap, QPainter, QPainterPath, QPen, QCursor, QIcon, QFont, QRegion,
 )
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QScrollArea, QCheckBox, QDialog, QLineEdit, QTextEdit, QDateTimeEdit,
-    QComboBox, QSystemTrayIcon, QMenu, QFrame, QSizePolicy, QSlider,
+    QComboBox, QSystemTrayIcon, QMenu, QFrame, QSizePolicy, QSlider, QTimeEdit,
 )
 
 APP_NAME = "悬浮任务清单"
@@ -60,7 +60,7 @@ THEMES = {
 }
 
 # 当前设置（由 FloatingPanel 从 tasks.json 载入并维护）
-SETTINGS = {"theme": "dark", "opacity": 1.0}
+SETTINGS = {"theme": "dark", "opacity": 1.0, "daily_remind_time": "22:00"}
 
 
 def theme():
@@ -446,6 +446,20 @@ class SettingsDialog(QDialog):
         hint.setStyleSheet(f"color: {tc('text_dim')}; font-size: 11px;")
         lay.addWidget(hint)
 
+        lay.addWidget(dim_label("每日任务提醒时间"))
+        self.time_edit = QTimeEdit()
+        hh, mm = SETTINGS.get("daily_remind_time", "22:00").split(":")
+        self.time_edit.setTime(QTime(int(hh), int(mm)))
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.timeChanged.connect(
+            lambda t: panel.set_daily_remind_time(t.toString("HH:mm"))
+        )
+        lay.addWidget(self.time_edit)
+
+        hint2 = QLabel("当日未完成的每日任务，在该时间提醒（23:59 截止）")
+        hint2.setStyleSheet(f"color: {tc('text_dim')}; font-size: 11px;")
+        lay.addWidget(hint2)
+
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)
         lay.addWidget(close_btn, alignment=Qt.AlignRight)
@@ -695,6 +709,11 @@ class FloatingPanel(QWidget):
         save_data(self.data)
         self.setWindowOpacity(value)
 
+    def set_daily_remind_time(self, value):
+        SETTINGS["daily_remind_time"] = value
+        self.data["settings"] = dict(SETTINGS)
+        save_data(self.data)
+
     def open_settings(self):
         dlg = SettingsDialog(self)
         dlg.exec()
@@ -930,6 +949,19 @@ class FloatingPanel(QWidget):
         changed = False
         for task in self.data["tasks"]:
             done, dt = effective_state(task, now)
+            # 每日任务日末提醒：当日未完成时，在设定时间点提醒 23:59 前完成
+            if task.get("repeat") == "daily" and not done:
+                hh, mm = SETTINGS.get("daily_remind_time", "22:00").split(":")
+                remind_point = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+                today_str = now.date().isoformat()
+                if now >= remind_point and task.get("daily_reminded") != today_str:
+                    task["daily_reminded"] = today_str
+                    self.tray.showMessage(
+                        "每日任务提醒",
+                        f"「{task['title']}」今天还未完成，记得在 23:59 前完成",
+                        QSystemTrayIcon.Information, 5000,
+                    )
+                    changed = True
             if done or dt is None:
                 continue
             delta = (dt - now).total_seconds()
