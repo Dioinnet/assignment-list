@@ -1,0 +1,6 @@
+# 本地数据与缓存，不上传
+tasks.json
+__pycache__/
+*.pyc
+_*.json
+_*.png
