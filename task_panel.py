@@ -215,6 +215,44 @@ def parse_ddl(task):
         return None
 
 
+def parse_dt(s):
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        return None
+
+
+EVENT_COLOR = "#9b59b6"        # 事件标记色：紫
+EVENT_ENDED_COLOR = "#7a828f"  # 已结束事件：灰
+
+
+def event_state(item, now):
+    """事件：返回 (阶段, 参考时间)。阶段：upcoming 未开始 / ongoing 进行中 / ended 已结束。"""
+    start = parse_dt(item.get("start"))
+    end = parse_dt(item.get("end"))
+    if end is not None and now > end:
+        return "ended", end
+    if start is not None and now >= start:
+        return "ongoing", end
+    return "upcoming", start
+
+
+def new_event(title, note, start, end):
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "type": "event",
+        "title": title,
+        "note": note,
+        "start": start,        # ISO 字符串
+        "end": end,            # ISO 字符串
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "notified_soon": None,
+        "notified_start": None,
+    }
+
+
 def recur_effective(task, now):
     """重复任务：返回 (本期是否已完成, 当前生效截止时间)。
     每日任务按自然日重置；每周任务按 7 天周期（锚定原 DDL 的星期）重置。"""
@@ -254,7 +292,21 @@ def effective_state(task, now):
 
 
 def tier_of(task, now):
-    """0 过期 / 1 24h内 / 2 72h内 / 3 更远 / 4 无DDL / 9 已完成"""
+    """0 过期/进行中事件 / 1 24h内 / 2 72h内 / 3 更远 / 4 无DDL / 9 已完成或已结束"""
+    if task.get("type") == "event":
+        phase, ref = event_state(task, now)
+        if phase == "ended":
+            return 9
+        if phase == "ongoing":
+            return 0
+        if ref is None:
+            return 4
+        delta = (ref - now).total_seconds()
+        if delta <= 24 * 3600:
+            return 1
+        if delta <= 72 * 3600:
+            return 2
+        return 3
     done, dt = effective_state(task, now)
     if done:
         return 9
@@ -270,26 +322,48 @@ def tier_of(task, now):
     return 3
 
 
+def _fmt_delta(delta_seconds):
+    delta = abs(int(delta_seconds))
+    days, rem = divmod(delta, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days:
+        return f"{days} 天 {hours} 小时"
+    if hours:
+        return f"{hours} 小时 {mins} 分"
+    return f"{mins} 分钟"
+
+
 def countdown_text(task, now):
+    if task.get("type") == "event":
+        phase, ref = event_state(task, now)
+        if phase == "ended":
+            return "已结束"
+        if ref is None:
+            return ""
+        if phase == "ongoing":
+            return "进行中 · 剩 " + _fmt_delta((ref - now).total_seconds()) + "结束"
+        return _fmt_delta((ref - now).total_seconds()) + "后开始"
     _, dt = effective_state(task, now)
     if dt is None:
         return "无截止时间"
     delta = (dt - now).total_seconds()
     past = delta < 0
-    delta = abs(int(delta))
-    days, rem = divmod(delta, 86400)
-    hours, rem = divmod(rem, 3600)
-    mins = rem // 60
-    if days:
-        txt = f"{days} 天 {hours} 小时"
-    elif hours:
-        txt = f"{hours} 小时 {mins} 分"
-    else:
-        txt = f"{mins} 分钟"
-    return ("已过期 " if past else "剩 ") + txt
+    return ("已过期 " if past else "剩 ") + _fmt_delta(delta)
 
 
 def fmt_ddl(task, now):
+    if task.get("type") == "event":
+        start = parse_dt(task.get("start"))
+        end = parse_dt(task.get("end"))
+        if start is None:
+            return ""
+        s = start.strftime("%m-%d %H:%M ") + WEEKDAYS_CN[start.weekday()]
+        if end is None:
+            return s
+        if end.date() == start.date():
+            return f"{s} — {end.strftime('%H:%M')}"
+        return f"{s} — {end.strftime('%m-%d %H:%M')}"
     _, dt = effective_state(task, now)
     if dt is None:
         return ""
@@ -338,11 +412,46 @@ class TaskDialog(QDialog):
         self.note_edit.setMaximumHeight(60)
         lay.addWidget(self.note_edit)
 
+        # 类型：任务 / 事件
+        lay.addWidget(dim_label("类型"))
+        self.type_combo = QComboBox()
+        self.type_combo.addItem("任务（有截止时间）", "task")
+        self.type_combo.addItem("事件（开始–结束）", "event")
+        is_event = bool(task and task.get("type") == "event")
+        self.type_combo.setCurrentIndex(1 if is_event else 0)
+        self.type_combo.currentIndexChanged.connect(self._on_type_changed)
+        lay.addWidget(self.type_combo)
+
+        # 事件字段：开始 / 结束时间
+        self.start_lbl = dim_label("开始时间")
+        lay.addWidget(self.start_lbl)
+        self.start_edit = QDateTimeEdit()
+        self.start_edit.setCalendarPopup(True)
+        self.start_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        start_dt = parse_dt(task.get("start")) if is_event else None
+        self.start_edit.setDateTime(
+            start_dt or (datetime.now() + timedelta(days=1)).replace(second=0, microsecond=0)
+        )
+        lay.addWidget(self.start_edit)
+
+        self.end_lbl = dim_label("结束时间")
+        lay.addWidget(self.end_lbl)
+        self.end_edit = QDateTimeEdit()
+        self.end_edit.setCalendarPopup(True)
+        self.end_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        end_dt = parse_dt(task.get("end")) if is_event else None
+        self.end_edit.setDateTime(
+            end_dt or (datetime.now() + timedelta(days=1, hours=1)).replace(second=0, microsecond=0)
+        )
+        lay.addWidget(self.end_edit)
+
+        # 任务字段：截止时间 / 重复
         self.no_ddl = QCheckBox("无截止时间")
         self.no_ddl.setChecked(not (task and task.get("ddl")))
         lay.addWidget(self.no_ddl)
 
-        lay.addWidget(dim_label("截止时间（与本机时间同步）"))
+        self.ddl_lbl = dim_label("截止时间（与本机时间同步）")
+        lay.addWidget(self.ddl_lbl)
         self.ddl_edit = QDateTimeEdit()
         self.ddl_edit.setCalendarPopup(True)
         self.ddl_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
@@ -354,7 +463,8 @@ class TaskDialog(QDialog):
         lay.addWidget(self.ddl_edit)
         self.no_ddl.toggled.connect(self.ddl_edit.setDisabled)
 
-        lay.addWidget(dim_label("重复"))
+        self.repeat_lbl = dim_label("重复")
+        lay.addWidget(self.repeat_lbl)
         self.repeat_combo = QComboBox()
         self.repeat_combo.addItem("不重复", "none")
         self.repeat_combo.addItem("每日", "daily")
@@ -363,6 +473,8 @@ class TaskDialog(QDialog):
             idx = self.repeat_combo.findData(task.get("repeat", "none"))
             self.repeat_combo.setCurrentIndex(max(idx, 0))
         lay.addWidget(self.repeat_combo)
+
+        self._on_type_changed()
 
         btns = QHBoxLayout()
         ok = QPushButton("保存")
@@ -379,6 +491,13 @@ class TaskDialog(QDialog):
         lay.addSpacing(6)
         lay.addLayout(btns)
 
+    def _on_type_changed(self):
+        is_event = self.type_combo.currentData() == "event"
+        for w in (self.start_lbl, self.start_edit, self.end_lbl, self.end_edit):
+            w.setVisible(is_event)
+        for w in (self.no_ddl, self.ddl_lbl, self.ddl_edit, self.repeat_lbl, self.repeat_combo):
+            w.setVisible(not is_event)
+
     def accept(self):
         title = self.title_edit.text().strip()
         if not title:
@@ -387,13 +506,31 @@ class TaskDialog(QDialog):
         # 同名检测：编辑自身时排除原标题
         current = self.task["title"] if self.task else None
         if title in self.existing_titles and title != current:
+            self.warn_lbl.setText("已存在同名任务，请换一个标题")
             self.warn_lbl.show()
             self.title_edit.setFocus()
             self.title_edit.selectAll()
             return
         self.warn_lbl.hide()
+        if self.type_combo.currentData() == "event":
+            start = self.start_edit.dateTime().toPython().replace(second=0, microsecond=0)
+            end = self.end_edit.dateTime().toPython().replace(second=0, microsecond=0)
+            if end <= start:
+                self.warn_lbl.setText("结束时间必须晚于开始时间")
+                self.warn_lbl.show()
+                return
+            self.result_task = {
+                "type": "event",
+                "title": title,
+                "note": self.note_edit.toPlainText().strip(),
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+            }
+            super().accept()
+            return
         ddl = None if self.no_ddl.isChecked() else self.ddl_edit.dateTime().toPython().replace(second=0, microsecond=0).isoformat()
         self.result_task = {
+            "type": "task",
             "title": title,
             "note": self.note_edit.toPlainText().strip(),
             "ddl": ddl,
@@ -475,8 +612,14 @@ class TaskRow(QFrame):
         super().__init__()
         self.task = task
         tier = tier_of(task, now)
-        color, _ = TIER_COLORS[tier]
-        done, _ = effective_state(task, now)
+        is_event = task.get("type") == "event"
+        if is_event:
+            phase, _ = event_state(task, now)
+            color = EVENT_ENDED_COLOR if phase == "ended" else EVENT_COLOR
+            done = False
+        else:
+            color, _ = TIER_COLORS[tier]
+            done, _ = effective_state(task, now)
         self.setObjectName("taskRow")
         self.setStyleSheet(
             f"#taskRow {{ background: {tc('card')}; border-left: 3px solid {color};"
@@ -488,11 +631,18 @@ class TaskRow(QFrame):
         lay.setContentsMargins(10, 8, 8, 8)
         lay.setSpacing(8)
 
-        box = QCheckBox()
-        box.setChecked(done)
-        # 用 clicked（仅用户真实点击触发），避免程序化勾选造成二次触发
-        box.clicked.connect(lambda _c: on_toggle(self.task))
-        lay.addWidget(box)
+        if is_event:
+            # 事件无完成概念，显示紫色标记代替复选框
+            marker = QLabel("◆")
+            marker.setFixedWidth(16)
+            marker.setStyleSheet(f"color: {color}; font-size: 12px;")
+            lay.addWidget(marker)
+        else:
+            box = QCheckBox()
+            box.setChecked(done)
+            # 用 clicked（仅用户真实点击触发），避免程序化勾选造成二次触发
+            box.clicked.connect(lambda _c: on_toggle(self.task))
+            lay.addWidget(box)
 
         mid = QVBoxLayout()
         mid.setSpacing(2)
@@ -862,8 +1012,10 @@ class FloatingPanel(QWidget):
         titles = [t["title"] for t in self.data["tasks"]]
         dlg = TaskDialog(self, existing_titles=titles)
         if dlg.exec() and dlg.result_task:
-            task = new_task(**dlg.result_task)
-            self.data["tasks"].append(task)
+            r = dict(dlg.result_task)
+            kind = r.pop("type", "task")
+            item = new_event(**r) if kind == "event" else new_task(**r)
+            self.data["tasks"].append(item)
             save_data(self.data)
             self.rebuild_list()
 
@@ -875,6 +1027,7 @@ class FloatingPanel(QWidget):
             task["done_at"] = None      # 编辑后重新计时
             task["notified_soon"] = None
             task["notified_over"] = None
+            task["notified_start"] = None
             save_data(self.data)
             self.rebuild_list()
 
@@ -913,7 +1066,10 @@ class FloatingPanel(QWidget):
         else:
             def key(t):
                 tier = tier_of(t, now)
-                _, dt = effective_state(t, now)
+                if t.get("type") == "event":
+                    _, dt = event_state(t, now)
+                else:
+                    _, dt = effective_state(t, now)
                 return (tier, dt or datetime.max, t["created"])
             tasks = sorted(self.data["tasks"], key=key)
 
@@ -932,7 +1088,7 @@ class FloatingPanel(QWidget):
 
         # 顶部统计：进行中 / 已过期 / 已完成
         active = sum(1 for t in tasks if tier_of(t, now) != 9)
-        overdue = sum(1 for t in tasks if tier_of(t, now) == 0)
+        overdue = sum(1 for t in tasks if tier_of(t, now) == 0 and t.get("type") != "event")
         html = f'<span style="color:{tc("text_dim")};">{active} 项进行中</span>'
         if overdue:
             html += f'  ·  <span style="color:#e9594f;">{overdue} 项已过期</span>'
@@ -948,6 +1104,31 @@ class FloatingPanel(QWidget):
         now = datetime.now()
         changed = False
         for task in self.data["tasks"]:
+            # 事件：开始前 30 分钟提醒一次，开始时提醒一次
+            if task.get("type") == "event":
+                phase, _ = event_state(task, now)
+                start = parse_dt(task.get("start"))
+                if start is None or phase == "ended":
+                    continue
+                key = start.isoformat()
+                if phase == "upcoming":
+                    delta = (start - now).total_seconds()
+                    if 0 < delta <= 1800 and task.get("notified_soon") != key:
+                        task["notified_soon"] = key
+                        mins = max(int(delta // 60), 1)
+                        self.tray.showMessage(
+                            "事件提醒", f"「{task['title']}」将在 {mins} 分钟后开始",
+                            QSystemTrayIcon.Warning, 5000,
+                        )
+                        changed = True
+                elif phase == "ongoing" and task.get("notified_start") != key:
+                    task["notified_start"] = key
+                    self.tray.showMessage(
+                        "事件开始", f"「{task['title']}」现在开始了",
+                        QSystemTrayIcon.Information, 5000,
+                    )
+                    changed = True
+                continue
             done, dt = effective_state(task, now)
             # 每日任务日末提醒：当日未完成时，在设定时间点提醒 23:59 前完成
             if task.get("repeat") == "daily" and not done:

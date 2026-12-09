@@ -12,6 +12,8 @@ A floating, always-on-top task list widget for Windows, built with Python + PySi
 - Recurring tasks (daily / weekly) that reset automatically each period
 - Checkbox to complete tasks; completed tasks sink to the bottom
 - Urgency sorting: overdue (red) > 24 h (orange) > 72 h (yellow) > later (blue) > no DDL (gray)
+- Events with start/end times (e.g. exams): purple marker, no checkbox, ongoing events pinned to top
+- Event notifications: 30 minutes before start and at start time
 - Toast notifications when a deadline is within 1 hour or has passed
 - System tray support + Windows autostart
 - Dark / light theme and adjustable window opacity (30%–100%)
